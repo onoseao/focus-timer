@@ -461,9 +461,13 @@
         function showWakeStatus(){
           if (!wakeWanted) { wakeStatus.className = 'wake-status'; wakeStatus.textContent = ''; return; }
           wakeStatus.className = 'wake-status show ' + ((wakeLock || wakeFallbackOn) ? 'on' : 'warn');
-          wakeStatus.textContent = (wakeLock || wakeFallbackOn)
-            ? '⏻ 計測中は画面が消えないようにしています'
-            : '画面を消さない設定を取得できませんでした。このまま画面に触れず置くと消えることがあります';
+          if (wakeLock || wakeFallbackOn) {
+            wakeStatus.textContent = paused && !running
+              ? '⏻ 一時停止中も画面が消えないようにしています（戻ってきたら自動で効き直します）'
+              : '⏻ 計測中は画面が消えないようにしています';
+          } else {
+            wakeStatus.textContent = '画面を消さない設定を取得できませんでした。このまま画面に触れず置くと消えることがあります';
+          }
         }
         function startWakeFallback(){
           if (wakeFallbackOn || !wakeVideo) return;
@@ -488,7 +492,7 @@
           wakeWanted = true;
           if (!wakeWatchdog) {
             wakeWatchdog = setInterval(function(){
-              if (wakeWanted && running && document.visibilityState === 'visible' && !wakeLock) requestWake();
+              if (wakeWanted && (running || paused) && document.visibilityState === 'visible' && !wakeLock) requestWake();
             }, 5000);
           }
           if (!('wakeLock' in navigator) || !navigator.wakeLock) { startWakeFallback(); showWakeStatus(); return; }
@@ -558,7 +562,7 @@
           startBtn.classList.remove('pause');
           phaseLabel.classList.remove('done', 'rest');
           phaseLabel.textContent = mode === 'loop' ? '一時停止中（セット ' + curSet + ' / ' + totalSets + '）' : '一時停止中';
-          releaseWake();
+          requestWake();
           render();
         }
         function reset(){
@@ -747,10 +751,14 @@
         });
         document.addEventListener('visibilitychange', function(){
           if (document.visibilityState !== 'visible') return;
-          if (running) { requestWake(); tick(); }
+          if (running || paused) requestWake();
+          if (running) tick();
         });
         window.addEventListener('focus', function(){
-          if (running && !wakeLock) requestWake();
+          if ((running || paused) && !wakeLock) requestWake();
+        });
+        window.addEventListener('pageshow', function(){
+          if ((running || paused) && !wakeLock) requestWake();
         });
         window.addEventListener('pagehide', function(){
           if (wakeLock) { var wl = wakeLock; wakeLock = null; wl.release().catch(function(){}); }
