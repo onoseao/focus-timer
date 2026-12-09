@@ -304,7 +304,7 @@
             <button type="button" class="sound-btn" id="soundOffBtn" aria-pressed="false">音なし<small>バイブだけで知らせる</small></button>
           </div>
           <button type="button" class="sound-test" id="soundTestBtn">音をテストする</button>
-          <p class="sound-note" id="soundNote">合図のときに音が鳴ります。始める前に「音をテストする」で聞こえるか確かめてね。</p>
+          <p class="sound-note" id="soundNote">集中→休憩、休憩→集中の切り替わりでも合図の音が2回鳴ります。始める前に「音をテストする」で聞こえるか確かめてね。</p>
         </div>
 
         <div class="phase" id="phaseLabel">集中の時間</div>
@@ -672,47 +672,159 @@
             try { navigator.audioSession.type = 'playback'; } catch (e) {}
           }
           ensureAudio();
+          // 起きたらキープアライブを開始し、<audio>側の合図チャンネルも解錠しておく
+          if (audioCtx && audioCtx.state === 'running') startKeepAlive();
+          unlockFallbackAudio();
+        }
+        /* ---- 合図音を「切り替わりの瞬間に確実に」鳴らすための仕組み ----
+           長時間さわらないでいるとブラウザが AudioContext を止めてしまい、
+           タイマー側から起こそうとしても切り替わりの瞬間に間に合わず鳴らないことがある。
+           対策は3段構え：
+           1) 計測中はほぼ無音の音を流し続け＋定期的に resume して、止められにくくする
+           2) 合図は音量を上げ、同じメロディを2回繰り返して聞き逃しにくくする
+           3) それでも Web Audio が起きないときは、<audio> 要素の別チャンネルで鳴らす */
+        var keepAliveOsc = null;
+        var keepAliveTimer = null;
+        var fallbackAudio = null;
+        var fallbackUnlocked = false;
+        var wavUrls = {};
+        function startKeepAlive(){
+          if (!audioCtx) return;
+          if (!keepAliveOsc) {
+            try {
+              var osc = audioCtx.createOscillator();
+              var g = audioCtx.createGain();
+              osc.type = 'sine';
+              osc.frequency.value = 440;
+              g.gain.value = 0.0001; // 聞こえない音量。これを流し続けることで眠らせない
+              osc.connect(g); g.connect(audioCtx.destination);
+              osc.start();
+              keepAliveOsc = osc;
+            } catch (e) {}
+          }
+          if (!keepAliveTimer) {
+            keepAliveTimer = setInterval(function(){
+              if (!soundOn || !audioCtx) return;
+              if (audioCtx.state !== 'running') { try { audioCtx.resume(); } catch (e) {} }
+            }, 4000);
+          }
+        }
+        function wavUrlFromSamples(samples, sr){
+          var n = samples.length;
+          var buf = new ArrayBuffer(44 + n * 2);
+          var dv = new DataView(buf);
+          function wstr(off, str){ for (var i = 0; i < str.length; i++) dv.setUint8(off + i, str.charCodeAt(i)); }
+          wstr(0, 'RIFF'); dv.setUint32(4, 36 + n * 2, true); wstr(8, 'WAVE'); wstr(12, 'fmt ');
+          dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+          dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+          wstr(36, 'data'); dv.setUint32(40, n * 2, true);
+          for (var j = 0; j < n; j++) dv.setInt16(44 + j * 2, samples[j], true);
+          return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+        }
+        function chimeNotes(kind){
+          if (kind === 'break') return [659.25, 523.25, 392.00];   // 集中→休憩：下がっていく音
+          if (kind === 'alldone') return [523.25, 659.25, 783.99, 1046.50];
+          return [523.25, 659.25, 783.99];                          // 休憩→集中：上がっていく音
+        }
+        function makeWavUrl(kind){
+          var sr = 22050;
+          var notes = chimeNotes(kind);
+          var noteLen = 0.32, gap = 0.06, rounds = 2;
+          var roundLen = notes.length * (noteLen + gap);
+          var totalSec = roundLen * rounds + 0.5;
+          var n = Math.floor(sr * totalSec);
+          var data = new Int16Array(n);
+          for (var r = 0; r < rounds; r++) {
+            for (var i = 0; i < notes.length; i++) {
+              var startS = Math.floor((r * roundLen + i * (noteLen + gap) + r * 0.45) * sr);
+              var lenS = Math.floor((noteLen + 0.4) * sr);
+              for (var s = 0; s < lenS && startS + s < n; s++) {
+                var t = s / sr;
+                var env = Math.min(1, t / 0.02) * Math.exp(-t * 2.2);
+                var v = (Math.sin(2 * Math.PI * notes[i] * t) + 0.25 * Math.sin(4 * Math.PI * notes[i] * t)) * env * 0.7;
+                var idx = startS + s;
+                var mixed = data[idx] / 32768 + v;
+                data[idx] = Math.max(-32768, Math.min(32767, Math.round(mixed * 32767)));
+              }
+            }
+          }
+          return wavUrlFromSamples(data, sr);
+        }
+        function playWavFallback(kind){
+          try {
+            if (!wavUrls[kind]) wavUrls[kind] = makeWavUrl(kind);
+            if (!fallbackAudio) fallbackAudio = new Audio();
+            fallbackAudio.src = wavUrls[kind];
+            fallbackAudio.volume = 1;
+            var p = fallbackAudio.play();
+            if (p && p.catch) p.catch(function(){});
+          } catch (e) {}
+        }
+        function unlockFallbackAudio(){
+          // ユーザーが触れたタイミングで無音を1回再生し、<audio>側も後から鳴らせる状態にしておく
+          if (fallbackUnlocked) return;
+          try {
+            if (!fallbackAudio) fallbackAudio = new Audio();
+            if (!wavUrls.silent) wavUrls.silent = wavUrlFromSamples(new Int16Array(2205), 22050);
+            if (fallbackAudio.src !== wavUrls.silent) fallbackAudio.src = wavUrls.silent;
+            var p = fallbackAudio.play();
+            if (p && p.then) p.then(function(){ fallbackUnlocked = true; }).catch(function(){});
+            else fallbackUnlocked = true;
+          } catch (e) {}
         }
         function tone(freq, start, dur, vol){
           var osc = audioCtx.createOscillator();
           var gain = audioCtx.createGain();
           osc.type = 'sine';
           osc.frequency.value = freq;
+          // 倍音を少し混ぜて、小さなスピーカーでも聞き取りやすくする
+          var osc2 = audioCtx.createOscillator();
+          var gain2 = audioCtx.createGain();
+          osc2.type = 'sine';
+          osc2.frequency.value = freq * 2;
           gain.gain.setValueAtTime(0, start);
-          gain.gain.linearRampToValueAtTime(vol, start + 0.03);
+          gain.gain.linearRampToValueAtTime(vol, start + 0.02);
           gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
+          gain2.gain.setValueAtTime(0, start);
+          gain2.gain.linearRampToValueAtTime(vol * 0.25, start + 0.02);
+          gain2.gain.exponentialRampToValueAtTime(0.001, start + dur);
           osc.connect(gain); gain.connect(audioCtx.destination);
+          osc2.connect(gain2); gain2.connect(audioCtx.destination);
           osc.start(start); osc.stop(start + dur + 0.1);
+          osc2.start(start); osc2.stop(start + dur + 0.1);
         }
         function playTones(kind){
           if (!audioCtx) return;
-          var t = audioCtx.currentTime + 0.05;
-          if (kind === 'break') {
-            // 休憩入りは少し低く、落ち着いた2音
-            tone(659.25, t, 1.0, 0.2);
-            tone(523.25, t + 0.35, 1.2, 0.2);
-          } else if (kind === 'alldone') {
-            tone(523.25, t, 1.1, 0.22);
-            tone(659.25, t + 0.35, 1.1, 0.22);
-            tone(783.99, t + 0.7, 1.5, 0.22);
-          } else {
-            tone(523.25, t, 1.1, 0.22);
-            tone(783.99, t + 0.35, 1.1, 0.22);
+          var notes = chimeNotes(kind);
+          // 同じ合図を2回繰り返す（1回目を取りこぼしても2回目で気づけるように）
+          for (var r = 0; r < 2; r++) {
+            var t = audioCtx.currentTime + 0.05 + r * (notes.length * 0.38 + 0.45);
+            for (var i = 0; i < notes.length; i++) {
+              tone(notes[i], t + i * 0.38, 1.0, 0.5);
+            }
           }
         }
         function chime(kind){
           if (!soundOn) return;
           unlockAudio();
-          if (!audioCtx) return;
+          if (!audioCtx) { playWavFallback(kind); return; }
           if (audioCtx.state === 'running') { playTones(kind); return; }
-          // ブラウザに止められている場合は、再開を待ってから鳴らす（保険のタイマー付き）
-          var played = false;
-          function playOnce(){ if (!played) { played = true; playTones(kind); } }
-          try {
-            var p = audioCtx.resume();
-            if (p && p.then) p.then(playOnce).catch(playOnce);
-          } catch (e) {}
-          setTimeout(playOnce, 300);
+          // 止められていたら、起きるまで数回試してから鳴らす。
+          // 最後まで起きなければ <audio> 側のチャンネルで鳴らす
+          var attempts = 0;
+          var done = false;
+          function tryPlay(){
+            if (done) return;
+            if (audioCtx.state === 'running') { done = true; playTones(kind); return; }
+            attempts++;
+            try {
+              var p = audioCtx.resume();
+              if (p && p.then) p.then(tryPlay).catch(function(){});
+            } catch (e) {}
+            if (attempts >= 4) { done = true; playWavFallback(kind); return; }
+            setTimeout(tryPlay, 350);
+          }
+          tryPlay();
         }
         function showWakeStatus(){
           if (!wakeWanted) { wakeStatus.className = 'wake-status'; wakeStatus.textContent = ''; return; }
@@ -788,6 +900,7 @@
           endAt = Date.now() + remainMs;
           if (!timerId) timerId = setInterval(tick, 200);
           running = true;
+          if (soundOn) startKeepAlive();
           requestWake();
           paused = false;
           startBtn.textContent = '一時停止';
@@ -974,7 +1087,7 @@
           soundOffBtn.setAttribute('aria-pressed', on ? 'false' : 'true');
           soundTestBtn.classList.toggle('hide', !on);
           soundNote.textContent = on
-            ? '合図のときに音が鳴ります。始める前に「音をテストする」で聞こえるか確かめてね。'
+            ? '集中→休憩、休憩→集中の切り替わりでも合図の音が2回鳴ります。始める前に「音をテストする」で聞こえるか確かめてね。'
             : '音は鳴りません。合図はバイブだけで知らせます（バイブ対応の端末のみ）。';
           if (on) unlockAudio();
         }
@@ -1065,7 +1178,13 @@
           // 計測中だけでなく一時停止中も対象（メール等から戻った直後に消えるのを防ぐ）
           if (running || paused) requestWake();
           // 戻ってきたときに音声も起こし直す（合図音が鳴らなくなるのを防ぐ）
-          if (soundOn && audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+          if (soundOn && audioCtx && audioCtx.state !== 'running') {
+            try {
+              var rp = audioCtx.resume();
+              if (rp && rp.then) rp.then(startKeepAlive).catch(function(){});
+              else startKeepAlive();
+            } catch (e) {}
+          }
           // 眠っている間に過ぎた時間も時刻ベースで正しく判定する
           if (running) tick();
         });
