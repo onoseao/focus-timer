@@ -114,6 +114,23 @@
       .mode-btn[aria-pressed="true"] small{color:var(--accent)}
       .mode-btn:disabled{opacity:.45;cursor:default}
 
+      /* 音のモード切替 */
+      .sound-box{width:100%;margin-bottom:14px}
+      .sound-modes{display:flex;background:var(--surface-2);border-radius:12px;padding:4px;gap:4px}
+      .sound-btn{
+        flex:1;border:none;background:transparent;color:var(--ink-soft);border-radius:9px;
+        font-weight:700;font-size:.92rem;padding:8px 6px;min-height:44px;line-height:1.3;
+      }
+      .sound-btn small{display:block;font-size:.7rem;font-weight:500;color:var(--ink-faint)}
+      .sound-btn[aria-pressed="true"]{background:var(--surface);color:var(--ink);box-shadow:0 2px 8px rgba(29,42,34,.12)}
+      .sound-btn[aria-pressed="true"] small{color:var(--accent)}
+      .sound-test{
+        margin-top:8px;width:100%;border:1.5px solid var(--line);background:var(--surface);color:var(--ink);
+        border-radius:10px;font-weight:700;font-size:.88rem;padding:9px;min-height:44px;
+      }
+      .sound-test.hide{display:none}
+      .sound-note{font-size:.76rem;color:var(--ink-faint);line-height:1.55;margin:7px 2px 0;text-align:left}
+
       .group-label{
         width:100%;font-size:.74rem;font-weight:700;letter-spacing:.06em;color:var(--ink-faint);
         text-align:left;margin-top:12px;
@@ -247,6 +264,15 @@
           <button type="button" class="mode-btn" id="modeLoop" aria-pressed="false">セットで回す<small>作業＋休憩を繰り返す</small></button>
         </div>
 
+        <div class="sound-box">
+          <div class="sound-modes" role="group" aria-label="合図の音を選ぶ">
+            <button type="button" class="sound-btn" id="soundOnBtn" aria-pressed="true">音あり<small>合図で音が鳴る</small></button>
+            <button type="button" class="sound-btn" id="soundOffBtn" aria-pressed="false">音なし<small>バイブだけで知らせる</small></button>
+          </div>
+          <button type="button" class="sound-test" id="soundTestBtn">音をテストする</button>
+          <p class="sound-note" id="soundNote">合図のときに音が鳴ります。始める前に「音をテストする」で聞こえるか確かめてね。</p>
+        </div>
+
         <div class="phase" id="phaseLabel">集中の時間</div>
         <div class="sets-line" id="setsLine"></div>
         <div class="dial" id="dial">
@@ -351,6 +377,10 @@
         var loopTotal = document.getElementById('loopTotal');
         var modeSingleBtn = document.getElementById('modeSingle');
         var modeLoopBtn = document.getElementById('modeLoop');
+        var soundOnBtn = document.getElementById('soundOnBtn');
+        var soundOffBtn = document.getElementById('soundOffBtn');
+        var soundTestBtn = document.getElementById('soundTestBtn');
+        var soundNote = document.getElementById('soundNote');
         var modeBtns = [modeSingleBtn, modeLoopBtn];
         var workPresets = Array.prototype.slice.call(document.querySelectorAll('.preset[data-min]:not(.break-preset)'));
         var breakPresets = Array.prototype.slice.call(document.querySelectorAll('.break-preset'));
@@ -363,23 +393,24 @@
         var HINT_SINGLE = '合図が鳴ったら、いったん手を止めて下の3つをやる。<br />流されるのは普通のこと。戻れたら、それが成功。';
         var HINT_LOOP = '作業が終わると合図が鳴って、自動で休憩に入る。<br />最後のセットが終わったら止まる — 夜はそれが終える合図。';
 
-        var mode = 'single';
+        var mode = 'single';           // 'single' | 'loop'
         var workSec = 15 * 60;
         var breakSec = 5 * 60;
         var totalSets = 3;
         var curSet = 1;
-        var phase = 'work';
+        var phase = 'work';            // 'work' | 'break'
         var remainMs = workSec * 1000;
         var endAt = 0;
         var timerId = null;
         var running = false;
         var paused = false;
-        var finished = false;
+        var finished = false;          // 単発の終了、または全セット終了
         var returned = 0;
+        var soundOn = true;
         var audioCtx = null;
         var wakeLock = null;
-        var wakeWanted = false;
-        var wakeWatchdog = null;
+        var wakeWanted = false;      // 計測中は画面を消さない、という意思
+        var wakeWatchdog = null;     // Wake Lockが外れたら取り直す見張り
         var wakeVideo = document.getElementById('wakeVideo');
         var wakeStatus = document.getElementById('wakeStatus');
         var wakeFallbackOn = false;
@@ -394,6 +425,7 @@
           return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r;
         }
         function remainingTotalMs(){
+          // ループモードで「全部終わるまで」の残り時間
           if (mode !== 'loop') return remainMs;
           var rest = remainMs;
           if (phase === 'work') {
@@ -432,6 +464,13 @@
           }
           if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
         }
+        function unlockAudio(){
+          // iPhoneの消音スイッチが入っていても鳴るよう、再生カテゴリへ切り替える（対応端末のみ）
+          if ('audioSession' in navigator) {
+            try { navigator.audioSession.type = 'playback'; } catch (e) {}
+          }
+          ensureAudio();
+        }
         function tone(freq, start, dur, vol){
           var osc = audioCtx.createOscillator();
           var gain = audioCtx.createGain();
@@ -443,10 +482,11 @@
           osc.connect(gain); gain.connect(audioCtx.destination);
           osc.start(start); osc.stop(start + dur + 0.1);
         }
-        function chime(kind){
+        function playTones(kind){
           if (!audioCtx) return;
-          var t = audioCtx.currentTime;
+          var t = audioCtx.currentTime + 0.05;
           if (kind === 'break') {
+            // 休憩入りは少し低く、落ち着いた2音
             tone(659.25, t, 1.0, 0.2);
             tone(523.25, t + 0.35, 1.2, 0.2);
           } else if (kind === 'alldone') {
@@ -457,6 +497,20 @@
             tone(523.25, t, 1.1, 0.22);
             tone(783.99, t + 0.35, 1.1, 0.22);
           }
+        }
+        function chime(kind){
+          if (!soundOn) return;
+          unlockAudio();
+          if (!audioCtx) return;
+          if (audioCtx.state === 'running') { playTones(kind); return; }
+          // ブラウザに止められている場合は、再開を待ってから鳴らす（保険のタイマー付き）
+          var played = false;
+          function playOnce(){ if (!played) { played = true; playTones(kind); } }
+          try {
+            var p = audioCtx.resume();
+            if (p && p.then) p.then(playOnce).catch(playOnce);
+          } catch (e) {}
+          setTimeout(playOnce, 300);
         }
         function showWakeStatus(){
           if (!wakeWanted) { wakeStatus.className = 'wake-status'; wakeStatus.textContent = ''; return; }
@@ -470,6 +524,7 @@
           }
         }
         function startWakeFallback(){
+          // Wake Lock非対応（古いiOS Safariなど）向け: 小さな映像を再生し続けることでスリープを防ぐ
           if (wakeFallbackOn || !wakeVideo) return;
           try {
             if (!wakeVideo.src) {
@@ -491,6 +546,7 @@
         function requestWake(){
           wakeWanted = true;
           if (!wakeWatchdog) {
+            // システム側で解除された場合に備え、計測中は定期的に取り直す
             wakeWatchdog = setInterval(function(){
               if (wakeWanted && (running || paused) && document.visibilityState === 'visible' && !wakeLock) requestWake();
             }, 5000);
@@ -500,6 +556,7 @@
           if (document.visibilityState !== 'visible') return;
           navigator.wakeLock.request('screen').then(function(wl){
             wakeLock = wl;
+            // OS（電池節約・画面遷移など）に解除されたら印を消し、見張りに取り直させる
             wl.addEventListener('release', function(){
               if (wakeLock === wl) wakeLock = null;
               showWakeStatus();
@@ -536,7 +593,7 @@
           render();
         }
         function start(){
-          ensureAudio();
+          unlockAudio();
           finished = false;
           dial.classList.remove('finished');
           allDone.classList.remove('show');
@@ -562,6 +619,8 @@
           startBtn.classList.remove('pause');
           phaseLabel.classList.remove('done', 'rest');
           phaseLabel.textContent = mode === 'loop' ? '一時停止中（セット ' + curSet + ' / ' + totalSets + '）' : '一時停止中';
+          // 一時停止中も画面は消さない。他のアプリへ行くとブラウザに解除されるが、
+          // 戻ってきたときに visibilitychange / focus で取り直す
           requestWake();
           render();
         }
@@ -600,6 +659,7 @@
               if (curSet < totalSets) { enterBreak(); return; }
               finishAll(); return;
             }
+            // 休憩が終わったら次のセットへ自動で
             curSet++;
             phase = 'work';
             remainMs = workSec * 1000;
@@ -682,6 +742,28 @@
           reset();
         }
 
+        function setSound(on){
+          soundOn = on;
+          soundOnBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+          soundOffBtn.setAttribute('aria-pressed', on ? 'false' : 'true');
+          soundTestBtn.classList.toggle('hide', !on);
+          soundNote.textContent = on
+            ? '合図のときに音が鳴ります。始める前に「音をテストする」で聞こえるか確かめてね。'
+            : '音は鳴りません。合図はバイブだけで知らせます（バイブ対応の端末のみ）。';
+          if (on) unlockAudio();
+        }
+        soundOnBtn.addEventListener('click', function(){ setSound(true); });
+        soundOffBtn.addEventListener('click', function(){ setSound(false); });
+        soundTestBtn.addEventListener('click', function(){
+          unlockAudio();
+          chime('work');
+          soundNote.textContent = 'テスト音を鳴らしました。聞こえなかったら、音量と、iPhoneの側面の消音スイッチを確認してね。';
+        });
+        // 画面のどこかを触るたびに音声を起こしておく（合図のときに止められていて鳴らない、を防ぐ）
+        document.addEventListener('pointerdown', function(){
+          if (soundOn) unlockAudio();
+        });
+
         startBtn.addEventListener('click', function(){
           if (running) { pause(); return; }
           if (finished) {
@@ -697,6 +779,7 @@
         returnedBtn.addEventListener('click', function(){
           addReturned();
           if (mode === 'loop' && running && phase === 'break') {
+            // 休憩を切り上げて次のセットへ
             curSet++;
             phase = 'work';
             remainMs = workSec * 1000;
@@ -751,7 +834,12 @@
         });
         document.addEventListener('visibilitychange', function(){
           if (document.visibilityState !== 'visible') return;
+          // 画面が戻ってきたら、ブラウザに自動解除されたWake Lockを取り直す。
+          // 計測中だけでなく一時停止中も対象（メール等から戻った直後に消えるのを防ぐ）
           if (running || paused) requestWake();
+          // 戻ってきたときに音声も起こし直す（合図音が鳴らなくなるのを防ぐ）
+          if (soundOn && audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+          // 眠っている間に過ぎた時間も時刻ベースで正しく判定する
           if (running) tick();
         });
         window.addEventListener('focus', function(){
@@ -761,6 +849,7 @@
           if ((running || paused) && !wakeLock) requestWake();
         });
         window.addEventListener('pagehide', function(){
+          // ページを離れる時だけ解放する（計測中の復帰はvisibilitychangeで取り直す）
           if (wakeLock) { var wl = wakeLock; wakeLock = null; wl.release().catch(function(){}); }
         });
 
