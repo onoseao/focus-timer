@@ -244,6 +244,40 @@
         border-radius:12px;font-weight:700;font-size:.92rem;padding:10px;min-height:48px;
       }
       .spacer{flex:1}
+
+      /* 今日の記録 */
+      .history{
+        background:var(--surface);border:1px solid var(--line);border-radius:14px;
+        box-shadow:var(--shadow);padding:13px 14px 11px;
+      }
+      .history-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+      .history h2{margin:0;font-size:.95rem;font-weight:900}
+      .history-total{font-size:.82rem;color:var(--ink-soft);font-weight:700;text-align:right;white-space:nowrap}
+      .history-total b{color:var(--accent);font-size:1.08rem;font-weight:900;font-variant-numeric:tabular-nums}
+      .history-empty{margin:10px 0 3px;font-size:.86rem;line-height:1.6;color:var(--ink-faint)}
+      .history-date{font-size:.76rem;color:var(--ink-faint);font-weight:700;margin-top:2px}
+      .past-history{display:none}
+      .past-history.show{display:block}
+      .past-day{margin-top:12px}
+      .past-day:first-of-type{margin-top:8px}
+      .past-day-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px;padding-top:10px;border-top:1px solid var(--surface-2)}
+      .past-day:first-of-type .past-day-head{border-top:none;padding-top:0}
+      .past-day-date{font-size:.88rem;font-weight:900}
+      .past-day-total{font-size:.78rem;color:var(--ink-soft);font-weight:700;white-space:nowrap}
+      .past-day-total b{color:var(--accent);font-weight:900;font-variant-numeric:tabular-nums}
+      .history-list{list-style:none;margin:4px 0 0;padding:0}
+      .history-list li{
+        display:flex;align-items:baseline;gap:10px;padding:8px 0;
+        border-top:1px solid var(--surface-2);
+      }
+      .history-list li:first-child{border-top:none}
+      .h-time{flex:none;font-size:.8rem;color:var(--ink-faint);font-weight:700;font-variant-numeric:tabular-nums}
+      .h-min{flex:none;font-weight:900;font-size:.98rem;font-variant-numeric:tabular-nums}
+      .h-memo{flex:1;font-size:.86rem;color:var(--ink-soft);line-height:1.5;overflow-wrap:anywhere}
+      .h-tag{
+        flex:none;font-size:.7rem;font-weight:700;color:var(--rest);background:var(--rest-soft);
+        border-radius:999px;padding:2px 8px;white-space:nowrap;
+      }
       @media (max-width:380px){
         .foot{flex-direction:column}
         .counter{flex-direction:row;align-items:center;justify-content:center;gap:8px}
@@ -350,6 +384,24 @@
       </div>
       <button type="button" class="btn-count" id="countBtn">＋ 戻れた（合図の途中でも数えていい）</button>
 
+      <section class="history" aria-label="今日の記録">
+        <div class="history-head">
+          <h2>今日の記録</h2>
+          <div class="history-total" id="historyTotal">合計 <b>0分</b> ・ 0回</div>
+        </div>
+        <div class="history-date" id="historyDate"></div>
+        <p class="history-empty" id="historyEmpty">まだ記録はありません。タイマーを最後まで回し切ると、ここに1回分ずつ残ります。</p>
+        <ul class="history-list" id="historyList"></ul>
+      </section>
+
+      <section class="history past-history" id="pastHistory" aria-label="過去の記録">
+        <div class="history-head">
+          <h2>過去の記録</h2>
+          <div class="history-total" id="pastTotal"></div>
+        </div>
+        <div id="pastList"></div>
+      </section>
+
       <div class="spacer"></div>
     </main>
 
@@ -371,6 +423,13 @@
         var doneBtn = document.getElementById('doneBtn');
         var countNum = document.getElementById('countNum');
         var countBtn = document.getElementById('countBtn');
+        var historyList = document.getElementById('historyList');
+        var historyEmpty = document.getElementById('historyEmpty');
+        var historyTotal = document.getElementById('historyTotal');
+        var historyDate = document.getElementById('historyDate');
+        var pastHistory = document.getElementById('pastHistory');
+        var pastList = document.getElementById('pastList');
+        var pastTotal = document.getElementById('pastTotal');
         var memoInput = document.getElementById('memoInput');
         var hintText = document.getElementById('hintText');
         var loopSettings = document.getElementById('loopSettings');
@@ -406,6 +465,149 @@
         var paused = false;
         var finished = false;          // 単発の終了、または全セット終了
         var returned = 0;
+        var totalFocusMin = 0;         // 今日の記録：集中した合計分
+        var sessionCount = 0;          // 今日の記録：回し切った回数
+
+        /* ---- 記録の保存（localStorage） ----
+           構造: { days: { 'YYYY-MM-DD': { records:[{time,minutes,memo,tag}], returned:0 } } }
+           「今日」は当日のキーだけを表示し、過去の日付の記録は消さずに「過去の記録」に残す。 */
+        var STORAGE_KEY = 'focusTimerHistory.v1';
+        var store = { days: {} };
+        var activeDayKey = null;
+        function dateKeyOf(d){
+          var y = d.getFullYear();
+          var mo = d.getMonth() + 1;
+          var da = d.getDate();
+          return y + '-' + (mo < 10 ? '0' : '') + mo + '-' + (da < 10 ? '0' : '') + da;
+        }
+        function todayKey(){ return dateKeyOf(new Date()); }
+        function loadStore(){
+          try {
+            var raw = localStorage.getItem(STORAGE_KEY);
+            if (!raw) return { days: {} };
+            var parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object' || !parsed.days || typeof parsed.days !== 'object') return { days: {} };
+            return parsed;
+          } catch (e) { return { days: {} }; }
+        }
+        function saveStore(){
+          try { localStorage.setItem(STORAGE_KEY, JSON.stringify(store)); } catch (e) {}
+        }
+        function ensureDay(key){
+          if (!store.days[key] || typeof store.days[key] !== 'object') store.days[key] = { records: [], returned: 0 };
+          if (!Array.isArray(store.days[key].records)) store.days[key].records = [];
+          if (typeof store.days[key].returned !== 'number') store.days[key].returned = 0;
+          return store.days[key];
+        }
+        function dayTotals(day){
+          var total = 0;
+          for (var i = 0; i < day.records.length; i++) total += Number(day.records[i].minutes) || 0;
+          return { total: total, count: day.records.length };
+        }
+        function formatDayLabel(key){
+          var parts = key.split('-');
+          if (parts.length !== 3) return key;
+          var d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+          var wd = ['日', '月', '火', '水', '木', '金', '土'][d.getDay()];
+          return Number(parts[1]) + '月' + Number(parts[2]) + '日（' + wd + '）';
+        }
+        function buildRecordRow(rec){
+          var li = document.createElement('li');
+          var t = document.createElement('span');
+          t.className = 'h-time';
+          t.textContent = rec.time || '';
+          var m = document.createElement('span');
+          m.className = 'h-min';
+          m.textContent = rec.minutes + '分';
+          li.appendChild(t);
+          li.appendChild(m);
+          if (rec.memo) {
+            var memo = document.createElement('span');
+            memo.className = 'h-memo';
+            memo.textContent = rec.memo;
+            li.appendChild(memo);
+          }
+          if (rec.tag) {
+            var tg = document.createElement('span');
+            tg.className = 'h-tag';
+            tg.textContent = rec.tag;
+            li.appendChild(tg);
+          }
+          return li;
+        }
+        function renderHistory(){
+          if (!activeDayKey) return;
+          var day = ensureDay(activeDayKey);
+          var totals = dayTotals(day);
+          totalFocusMin = totals.total;
+          sessionCount = totals.count;
+          returned = day.returned;
+          countNum.textContent = returned;
+          historyDate.textContent = formatDayLabel(activeDayKey);
+          historyTotal.innerHTML = '合計 <b>' + totalFocusMin + '分</b> ・ ' + sessionCount + '回';
+          historyList.innerHTML = '';
+          // 新しい記録を上に
+          for (var i = day.records.length - 1; i >= 0; i--) {
+            historyList.appendChild(buildRecordRow(day.records[i]));
+          }
+          historyEmpty.style.display = day.records.length ? 'none' : '';
+          renderPast();
+        }
+        function renderPast(){
+          var keys = Object.keys(store.days).filter(function(k){ return k !== activeDayKey; }).sort().reverse();
+          var hasPast = false;
+          var allTotal = 0;
+          var allCount = 0;
+          pastList.innerHTML = '';
+          keys.forEach(function(key){
+            var day = store.days[key];
+            if (!day || !Array.isArray(day.records) || !day.records.length) return;
+            hasPast = true;
+            var totals = dayTotals(day);
+            allTotal += totals.total;
+            allCount += totals.count;
+            var wrap = document.createElement('div');
+            wrap.className = 'past-day';
+            var head = document.createElement('div');
+            head.className = 'past-day-head';
+            var dateEl = document.createElement('span');
+            dateEl.className = 'past-day-date';
+            dateEl.textContent = formatDayLabel(key);
+            var totalEl = document.createElement('span');
+            totalEl.className = 'past-day-total';
+            totalEl.innerHTML = '合計 <b>' + totals.total + '分</b> ・ ' + totals.count + '回';
+            head.appendChild(dateEl);
+            head.appendChild(totalEl);
+            wrap.appendChild(head);
+            var ul = document.createElement('ul');
+            ul.className = 'history-list';
+            for (var i = day.records.length - 1; i >= 0; i--) {
+              ul.appendChild(buildRecordRow(day.records[i]));
+            }
+            wrap.appendChild(ul);
+            pastList.appendChild(wrap);
+          });
+          pastHistory.classList.toggle('show', hasPast);
+          if (hasPast) pastTotal.innerHTML = 'これまで <b>' + allTotal + '分</b> ・ ' + allCount + '回';
+        }
+        function checkDayRollover(){
+          var nowKey = todayKey();
+          if (nowKey !== activeDayKey) {
+            activeDayKey = nowKey;
+            ensureDay(activeDayKey);
+            saveStore();
+            renderHistory();
+            return true;
+          }
+          return false;
+        }
+        function initStore(){
+          store = loadStore();
+          activeDayKey = todayKey();
+          ensureDay(activeDayKey);
+          saveStore();
+          renderHistory();
+        }
         var soundOn = true;
         var audioCtx = null;
         var wakeLock = null;
@@ -656,6 +858,7 @@
         function onPhaseEnd(){
           if (mode === 'loop') {
             if (phase === 'work') {
+              recordSession(workSec / 60, 'セット ' + curSet + ' / ' + totalSets);
               if (curSet < totalSets) { enterBreak(); return; }
               finishAll(); return;
             }
@@ -692,6 +895,7 @@
           running = false;
           clearInterval(timerId); timerId = null;
           finished = true;
+          recordSession(workSec / 60, null);
           dial.classList.add('finished');
           phaseLabel.classList.add('done');
           phaseLabel.textContent = '合図 — いったん手を止める';
@@ -728,8 +932,30 @@
           allDone.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
         function addReturned(){
-          returned++;
+          checkDayRollover();
+          var day = ensureDay(activeDayKey);
+          day.returned = (day.returned || 0) + 1;
+          returned = day.returned;
           countNum.textContent = returned;
+          saveStore();
+        }
+        function recordSession(minutes, tag){
+          // タイマーを最後まで回し切ったときだけ、今日の記録に1行残して保存する
+          checkDayRollover();
+          var now = new Date();
+          var hh = now.getHours();
+          var mm = now.getMinutes();
+          var timeStr = (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+          var memoText = memoInput.value.replace(/^\s+|\s+$/g, '');
+          var day = ensureDay(activeDayKey);
+          day.records.push({
+            time: timeStr,
+            minutes: minutes,
+            memo: memoText,
+            tag: tag || null
+          });
+          saveStore();
+          renderHistory();
         }
         function setMode(next){
           if (running) return;
@@ -834,6 +1060,7 @@
         });
         document.addEventListener('visibilitychange', function(){
           if (document.visibilityState !== 'visible') return;
+          checkDayRollover();
           // 画面が戻ってきたら、ブラウザに自動解除されたWake Lockを取り直す。
           // 計測中だけでなく一時停止中も対象（メール等から戻った直後に消えるのを防ぐ）
           if (running || paused) requestWake();
@@ -853,6 +1080,9 @@
           if (wakeLock) { var wl = wakeLock; wakeLock = null; wl.release().catch(function(){}); }
         });
 
+        initStore();
+        // ページを開いたまま日付が変わった場合にも「今日」を切り替える
+        setInterval(checkDayRollover, 60000);
         updateLoopTotal();
         render();
       })();
